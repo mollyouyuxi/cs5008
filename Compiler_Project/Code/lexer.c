@@ -17,6 +17,7 @@ typedef enum Token_Kind{
     TOKEN_CLOSE_BRACE,
     TOKEN_OPEN_BRACKET,   
     TOKEN_CLOSE_BRACKET, 
+    TOKEN_ASSIGN,
     // Arithmetic
     TOKEN_PLUS,           // +
     TOKEN_MINUS,          // -
@@ -338,8 +339,7 @@ Token Lexer_Symbol(Lexer *lexer){
                 token.token_kind = TOKEN_EQUAL;
                 Lexer_Advance(lexer);
             } else {
-                fprintf(stderr, "Error: Unexpected '='\n");
-                exit(1);
+                token.token_kind = TOKEN_ASSIGN;
             }
             break;
 
@@ -510,6 +510,9 @@ void Print_Token_Kind(Token_Kind kind){
         case TOKEN_CLOSE_BRACKET:
             printf("]");
             break;
+        case TOKEN_ASSIGN:
+            printf("=");
+            break;
         case TOKEN_PLUS:
             printf("+");
             break;
@@ -619,6 +622,9 @@ void Print_Token(Token token){
             break;
         case TOKEN_CLOSE_BRACKET:
             printf("]\n");
+            break;
+        case TOKEN_ASSIGN:
+            printf("=\n");
             break;
         case TOKEN_PLUS:
             printf("+\n");

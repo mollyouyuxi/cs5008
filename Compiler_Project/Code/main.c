@@ -6,6 +6,7 @@
 
 #include "string.c"
 #include "lexer.c"
+#include "symbol_table.c"
 #include "parser.c"
 #include "stack_machine.c"
 #include "codegen.c"

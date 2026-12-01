@@ -55,9 +55,18 @@ bool generate_asm_for_sm_instr(SM_Instr instr, FILE *out_file)
     switch(instr.kind){
         case SM_FN:
             fprintf(out_file, "%.*s:\n", Print_String(instr.fn_name));
+            fprintf(out_file, "    push rbp\n    mov rbp, rsp\n");
+            fprintf(out_file, "    sub rsp, %ld\n", 8L * instr.local_var_count);
             break;
         case SM_END_FN:
             fprintf(out_file, "\n");
+            break;
+        case SM_LOAD_LOCAL:
+            fprintf(out_file, "    push qword [rbp - %ld]\n", 8L * (instr.var_slot + 1));
+            break;
+        case SM_STORE_LOCAL:
+            fprintf(out_file, "    pop rax\n    mov [rbp - %ld], rax\n",
+                    8L * (instr.var_slot + 1));
             break;
         case SM_PUSH:
             if(instr.int_value >= INT32_MIN && instr.int_value <= INT32_MAX){
@@ -68,7 +77,7 @@ bool generate_asm_for_sm_instr(SM_Instr instr, FILE *out_file)
             }
             break;
         case SM_RETURN:
-            fprintf(out_file, "    pop rax\n    ret\n");
+            fprintf(out_file, "    pop rax\n    mov rsp, rbp\n    pop rbp\n    ret\n");
             break;
         case SM_ADD:
         case SM_SUB:

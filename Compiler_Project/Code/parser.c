@@ -6,7 +6,10 @@ typedef enum AST_Kind {
     AST_RETURN,
     AST_INTEGER,
     AST_BINOP,
-    AST_TYPE
+    AST_TYPE,
+    AST_LET,
+    AST_SET,
+    AST_IDENT
 } AST_Kind;
 
 const char *ast_kind_as_cstr(AST_Kind kind)
@@ -20,6 +23,9 @@ const char *ast_kind_as_cstr(AST_Kind kind)
 	case AST_RETURN:  return "RETURN";
 	case AST_INTEGER: return "INTEGER";
     case AST_BINOP: return "BINOP";
+    case AST_LET: return "LET";
+    case AST_SET: return "SET";
+    case AST_IDENT: return "IDENTIFIER";
 	default:          return "UNKNOWN (ERROR!)";
 	}
 }
@@ -38,6 +44,7 @@ typedef struct AST_Fn_Data{
     AST_List param;
     Type return_type;
     AST_List body; 
+    int local_var_count;
 } AST_Fn_Data;
 
 typedef struct AST_Binop_Data{
@@ -45,6 +52,27 @@ typedef struct AST_Binop_Data{
     AST_Node *rhs;
     Token_Kind operator;
 }AST_Binop_Data;
+
+typedef struct AST_Let_Data{
+    String name;
+    Type type;
+    Loc loc;
+    AST_Node *initializer;
+    int var_slot;
+}AST_Let_Data;
+
+typedef struct AST_Set_Data{
+    String name;
+    Loc loc;
+    AST_Node *value;
+    int var_slot;
+}AST_Set_Data;
+
+typedef struct AST_Ident_Data{
+    String name;
+    Loc loc;
+    int var_slot;
+}AST_Ident_Data;
 
 struct AST_Node{
     AST_Node *prev;
@@ -57,6 +85,9 @@ struct AST_Node{
         AST_List program;
         long int_value;
         AST_Node *return_expr;
+        AST_Let_Data let;
+        AST_Set_Data set;
+        AST_Ident_Data ident;
     };
 };
 
@@ -64,6 +95,9 @@ typedef struct Parser{
     Token_Array token_arr;
     long token_index;
     bool error_flag;
+
+    Symbol_Table symbols;
+    int next_var_slot;
 } Parser;
 
 typedef struct Parse_Result{
@@ -172,6 +206,13 @@ void Free_AST(AST_Node *node){
             Free_AST(node->binop.lhs);
             Free_AST(node->binop.rhs);
             break;
+        case AST_LET:
+            Free_AST(node->let.initializer);
+            break;
+        case AST_SET:
+            Free_AST(node->set.value);
+            break;
+        case AST_IDENT:
         case AST_TYPE:
         case AST_INTEGER:
         case AST_NONE:
@@ -204,6 +245,19 @@ AST_Node* parse_Primary(Parser *parser){
         node->int_value = token->token_data.value;
         parser->token_index++;
         return node;
+    }else if(token->token_kind == TOKEN_IDENT){
+        Symbol_Data *symbol = lookup_symbol(&parser->symbols, token->source);
+        if(symbol == NULL){
+            parser_Error(parser, token, "Variable has not been declared.\n");
+            return Make_AST_Node(AST_NONE);
+        }
+
+        AST_Node *node = Make_AST_Node(AST_IDENT);
+        node->ident.name = token->source;
+        node->ident.loc = token->loc;
+        node->ident.var_slot = symbol->variable_slot;
+        parser->token_index++;
+        return node;
     }else if(token->token_kind == TOKEN_OPEN_PAREN){
         parser->token_index++;
         AST_Node *node = parse_Expr(parser, 0);
@@ -211,9 +265,96 @@ AST_Node* parse_Primary(Parser *parser){
         Parser_Expect_Token(parser, TOKEN_CLOSE_PAREN);
         return node;
     }else{
-        parser_Error(parser, token, "Expected a number or '('\n");
+        parser_Error(parser, token, "Expected a number, identifier, or '('\n");
         return Make_AST_Node(AST_NONE);
     }
+}
+
+AST_Node *parse_Let(Parser *parser){
+    Parser_Expect_Keyword(parser, KEYWORD_LET);
+    if(parser->error_flag){
+        return Make_AST_Node(AST_NONE);
+    }
+    AST_Node *result = Make_AST_Node(AST_LET);
+
+    Token *name = Parser_Expect_Token(parser, TOKEN_IDENT);
+    if(parser->error_flag) return result;
+    result->let.name = name->source;
+    result->let.loc = name->loc;
+
+    // Check if this symbol name has been declared before.
+    if(lookup_symbol(&parser->symbols, name->source) != NULL){
+        parser_Error(parser, name, "Variable has already been declared in this scope.\n");
+        return result;
+    }
+
+    Parser_Expect_Token(parser, TOKEN_COLON);
+    if(parser->error_flag) return result;
+
+    Token *type = Parser_Expect_Token(parser, TOKEN_TYPE);
+    if(parser->error_flag) return result;
+    result->let.type = type->token_data.type;
+
+    // Initialization is optional;
+    if(Parser_Peek(parser, 0)->token_kind == TOKEN_ASSIGN){
+        parser->token_index++;
+        result->let.initializer = parse_Expr(parser, 0);
+    }
+
+    if(parser->error_flag) return result;
+
+    int slot = parser->next_var_slot;
+
+    Symbol_Data data = {
+        .variable_slot = slot,
+        .type = result->let.type,
+        .loc = result->let.loc,
+    };
+
+    if (!insert_symbol(&parser->symbols, result->let.name, data)) {
+        parser_Error(parser, name,
+                    "Variable has already been declared in this scope.\n");
+        return result;
+    }
+
+    result->let.var_slot = slot;
+    parser->next_var_slot++;
+
+    return result;
+}
+
+AST_Node *parse_Set(Parser *parser){
+    Parser_Expect_Keyword(parser, KEYWORD_SET);
+    if(parser->error_flag){
+        return Make_AST_Node(AST_NONE);
+    }
+    AST_Node *result = Make_AST_Node(AST_SET);
+    
+    Token *name = Parser_Expect_Token(parser, TOKEN_IDENT);
+    if(parser->error_flag){
+        return result;
+    }
+    result->set.name = name->source;
+    result->set.loc = name->loc;
+
+    Symbol_Data *symbol = lookup_symbol(&parser->symbols, name->source);
+    if(symbol == NULL){
+        parser_Error(parser, name, "Variable has not been declared.\n");
+        return result;
+    }
+    
+    result->set.var_slot = symbol->variable_slot;
+
+    Parser_Expect_Token(parser, TOKEN_ASSIGN);
+    if(parser->error_flag){
+        return result;
+    }
+
+    AST_Node *value = parse_Expr(parser, 0);
+    result->set.value = value;
+
+    return result;
+
 }
 
 AST_Node* parse_Expr(Parser *parser, int min_prec){
@@ -266,6 +407,10 @@ AST_Node* parse_Statement(Parser *parser){
     // Undo: other statements, eg: call_stmt, let, set, etc,.
     if(token->token_data.keyword == KEYWORD_RETURN){
         return parse_Return(parser);
+    }else if(token->token_data.keyword == KEYWORD_LET){
+        return parse_Let(parser);
+    }else if(token->token_data.keyword == KEYWORD_SET){
+        return parse_Set(parser);
     }else{
         parser_Error(parser, token, "Unsupported Keyword Token.\n");
         return Make_AST_Node(AST_NONE);
@@ -316,8 +461,14 @@ AST_Node* parse_Fn(Parser *parser){
         if(parser->error_flag) return node;
         node->fn.return_type = token_rtntype->token_data.type;
     }
+
+    // Generate Symbol table for its variables
+    parser->symbols = make_symbol_table(16);
+    parser->next_var_slot = 0;
     AST_List fn_body = parse_Block(parser);
     node->fn.body = fn_body;
+    node->fn.local_var_count = parser->next_var_slot;
+    free_symbol_table(&parser->symbols);
 
     return node;
     
@@ -328,7 +479,9 @@ Parse_Result parse_Program(Token_Array tokens){
     Parser parser = {
         .token_arr = tokens,
         .token_index = 0,
-        .error_flag = false
+        .error_flag = false,
+        .symbols = {0},
+        .next_var_slot = 0,
     };
     Parse_Result result = {
         .ast = Make_AST_Node(AST_PROGRAM),
@@ -400,6 +553,30 @@ void print_ast_with_indent(AST_Node *node, int depth){
             printf("\n");
             print_ast_with_indent(node->binop.lhs, depth + 1);
             print_ast_with_indent(node->binop.rhs, depth + 1);
+            break;
+        case AST_LET:
+            printf("%*slet %.*s: ", 2 * depth, "", Print_String(node->let.name));
+            switch (node->let.type){
+                case TYPE_INT: printf("int\n"); break;
+                case TYPE_STR: printf("str\n"); break;
+                case TYPE_BOOL: printf("bool\n"); break;
+                case TYPE_NONE: printf("<missing type>\n"); break;
+                default: printf("<unknown type>\n"); break;
+            }
+            if (node->let.initializer != NULL){
+                printf("%*sinitializer:\n", 2 * (depth + 1), "");
+                print_ast_with_indent(node->let.initializer, depth + 2);
+            }else{
+                printf("%*sinitializer: none\n", 2 * (depth + 1), "");
+            }
+            break;
+        case AST_SET:
+            printf("%*sset %.*s\n", 2 * depth, "", Print_String(node->set.name));
+            printf("%*svalue:\n", 2 * (depth + 1), "");
+            print_ast_with_indent(node->set.value, depth + 2);
+            break;
+        case AST_IDENT:
+            printf("%*sidentifier %.*s\n", 2 * depth, "", Print_String(node->ident.name));
             break;
         case AST_NONE:
             printf("%*sAST_NONE (invalid node)\n", 2 * depth, "");

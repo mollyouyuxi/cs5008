@@ -3,6 +3,8 @@ typedef enum SM_Kind{
     SM_END_FN,
     SM_RETURN,
     SM_PUSH,
+    SM_LOAD_LOCAL,  // Push the value stored in a local slot.
+    SM_STORE_LOCAL, // Pop a value into a local slot.
     SM_ADD,
     SM_SUB,
     SM_MUL,
@@ -12,10 +14,13 @@ typedef enum SM_Kind{
 
 typedef struct SM_Instr{
     SM_Kind kind;
+    int local_var_count; // Used by SM_FN to reserve local storage.
+    long param_count; // Function parameter count (currently zero).
 
     union{
     String fn_name;
     long int_value;
+    int var_slot;
     };
 
 }SM_Instr;
@@ -51,19 +56,27 @@ void SM_Instr_Append(SM_Instr_List *list, SM_Instr sm_instr){
 void Print_SM_Instr(SM_Instr sm_instr){
     switch(sm_instr.kind){
         case SM_FN:
-            printf("FN %.*s\n", Print_String(sm_instr.fn_name));
+            printf("BEGIN_FN %.*s\n", Print_String(sm_instr.fn_name));
+            printf("LOCALS %d\n", sm_instr.local_var_count);
+            printf("PARAMS %ld\n", sm_instr.param_count);
             break;
         case SM_END_FN:
-            printf("END_FN\n");
+            printf("END_FN %.*s\n", Print_String(sm_instr.fn_name));
             break;
         case SM_RETURN:
-            printf("RETURN\n");
+            printf("RET\n");
             break;
         case SM_PUSH:
             printf("PUSH %ld\n", sm_instr.int_value);
             break;
         case SM_ADD:
             printf("ADD\n");
+            break;
+        case SM_LOAD_LOCAL:
+            printf("LOAD %d\n", sm_instr.var_slot);
+            break;
+        case SM_STORE_LOCAL:
+            printf("STORE %d\n", sm_instr.var_slot);
             break;
         case SM_SUB:
             printf("SUB\n");
@@ -101,17 +114,28 @@ SM_Instr Make_SM_Push(long int_value){
 }
 
 // The name borrows its storage, just like the function name in the AST.
-SM_Instr Make_SM_Fn(String fn_name){
+SM_Instr Make_SM_Fn(String fn_name, int local_var_count, long param_count){
     SM_Instr result = {
         .kind = SM_FN,
         .fn_name = fn_name,
+        .local_var_count = local_var_count,
+        .param_count = param_count,
     };
     return result;
 }
 
-SM_Instr Make_SM_End_Fn(void){
+SM_Instr Make_SM_Load_Local(int var_slot){
+    return (SM_Instr){.kind = SM_LOAD_LOCAL, .var_slot = var_slot};
+}
+
+SM_Instr Make_SM_Store_Local(int var_slot){
+    return (SM_Instr){.kind = SM_STORE_LOCAL, .var_slot = var_slot};
+}
+
+SM_Instr Make_SM_End_Fn(String fn_name){
     SM_Instr result = {
         .kind = SM_END_FN,
+        .fn_name = fn_name,
     };
     return result;
 }
@@ -167,6 +191,11 @@ void Generate_SM_Expr(SM_Instr_List *list, AST_Node *expr){
     // For an integer node, append the value in the instruction
     if(expr->kind == AST_INTEGER){
         SM_Instr_Append(list, Make_SM_Push(expr->int_value));
+        return;
+    }
+
+    if(expr->kind == AST_IDENT){
+        SM_Instr_Append(list, Make_SM_Load_Local(expr->ident.var_slot));
         return;
     }
 
@@ -228,22 +257,36 @@ SM_Instr_List generate_Stack_Machine_Instr(AST_Node *ast){
             exit(1);
         }
         
-        SM_Instr_Append(&result, Make_SM_Fn(fn->fn.name));
+        SM_Instr_Append(&result, Make_SM_Fn(fn->fn.name, fn->fn.local_var_count,
+                                         fn->fn.param.count));
 
         // Generate the SM instruction for function body
         AST_Node *stmt = fn->fn.body.head;
         while(stmt != NULL){
-            if(stmt->kind != AST_RETURN){
-                fprintf(stderr, "Error: Expected an AST_RETURN statement.\n");
-                exit(1);
+            switch(stmt->kind){
+                case AST_LET:
+                    // SM_FN reserves every slot, even without an initializer.
+                    if(stmt->let.initializer != NULL){
+                        Generate_SM_Expr(&result, stmt->let.initializer);
+                        SM_Instr_Append(&result, Make_SM_Store_Local(stmt->let.var_slot));
+                    }
+                    break;
+                case AST_SET:
+                    Generate_SM_Expr(&result, stmt->set.value);
+                    SM_Instr_Append(&result, Make_SM_Store_Local(stmt->set.var_slot));
+                    break;
+                case AST_RETURN:
+                    Generate_SM_Expr(&result, stmt->return_expr);
+                    SM_Instr_Append(&result, Make_SM_Return());
+                    break;
+                default:
+                    fprintf(stderr, "Error: Unsupported statement kind %d.\n", stmt->kind);
+                    exit(1);
             }
-
-            Generate_SM_Expr(&result, stmt->return_expr);
-            SM_Instr_Append(&result, Make_SM_Return());
             stmt = stmt->next;
         }
 
-        SM_Instr_Append(&result, Make_SM_End_Fn());
+        SM_Instr_Append(&result, Make_SM_End_Fn(fn->fn.name));
         fn = fn->next;
     }
 
