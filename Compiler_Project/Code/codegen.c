@@ -50,25 +50,52 @@ bool generate_asm_for_fn(AST_Node *fn_node, FILE *out_file)
 
 
 
-bool generate_asm_for_sm_instr(SM_Instr instr, FILE *out_file)
+typedef struct ASM_State {
+    long stack_depth;
+    long call_cleanup_bytes;
+    bool args_pending;
+} ASM_State;
+
+bool generate_asm_for_sm_instr(SM_Instr instr, FILE *out_file, ASM_State *state)
 {
+    const char *arg_registers[] = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+    if(state->args_pending && instr.kind != SM_CALL){
+        fprintf(stderr, "ERROR: Expected CALL after ARGS.\n");
+        return false;
+    }
     switch(instr.kind){
         case SM_FN:
             fprintf(out_file, "%.*s:\n", Print_String(instr.fn_name));
             fprintf(out_file, "    push rbp\n    mov rbp, rsp\n");
-            fprintf(out_file, "    sub rsp, %ld\n", 8L * instr.local_var_count);
+            state->stack_depth = 0;
+            // Round the frame size up to a multiple of 16 bytes.
+            long frame_bytes = ((8L * instr.local_var_count + 15) / 16) * 16;
+            fprintf(out_file, "    sub rsp, %ld\n", frame_bytes);
+            for(long i = 0; i < instr.param_count; i++){
+                if(i < 6){
+                    fprintf(out_file, "    mov [rbp - %ld], %s\n", 8 * (i + 1), arg_registers[i]);
+                }else{
+                    fprintf(out_file, "    mov rax, [rbp + %ld]\n", 16 + 8 * (i - 6));
+                    fprintf(out_file, "    mov [rbp - %ld], rax\n", 8 * (i + 1));
+                }
+            }
             break;
         case SM_END_FN:
-            fprintf(out_file, "\n");
+            // A function without an explicit return must not fall into the next function.
+            fprintf(out_file, "    xor eax, eax\n    mov rsp, rbp\n    pop rbp\n    ret\n\n");
+            state->stack_depth = 0;
             break;
         case SM_LOAD_LOCAL:
+            state->stack_depth++;
             fprintf(out_file, "    push qword [rbp - %ld]\n", 8L * (instr.var_slot + 1));
             break;
         case SM_STORE_LOCAL:
+            state->stack_depth--;
             fprintf(out_file, "    pop rax\n    mov [rbp - %ld], rax\n",
                     8L * (instr.var_slot + 1));
             break;
         case SM_PUSH:
+            state->stack_depth++;
             if(instr.int_value >= INT32_MIN && instr.int_value <= INT32_MAX){
                 fprintf(out_file, "    push %ld\n", instr.int_value);
             }else{
@@ -77,13 +104,56 @@ bool generate_asm_for_sm_instr(SM_Instr instr, FILE *out_file)
             }
             break;
         case SM_RETURN:
+            state->stack_depth = 0;
             fprintf(out_file, "    pop rax\n    mov rsp, rbp\n    pop rbp\n    ret\n");
+            break;
+        case SM_ARGS: {
+            long count = instr.arg_count;
+            if(count < 0 || count > state->stack_depth){
+                fprintf(stderr, "ERROR: Invalid argument stack depth.\n");
+                return false;
+            }
+            long stack_args = count > 6 ? count - 6 : 0;
+            long padding = ((state->stack_depth + stack_args) % 2) * 8;
+            // Keep evaluated arguments in place while building the ABI call area.
+            fprintf(out_file, "    mov r11, rsp\n");
+            for(long i = 0; i < count && i < 6; i++){
+                fprintf(out_file, "    mov %s, [r11 + %ld]\n", arg_registers[i], 8 * (count - 1 - i));
+            }
+            if(padding) fprintf(out_file, "    sub rsp, %ld\n", padding);
+            // Argument 7 must be closest to the return address.
+            for(long i = count; i > 6; i--){
+                fprintf(out_file, "    push qword [r11 + %ld]\n", 8 * (count - i));
+            }
+            state->call_cleanup_bytes = 8 * (count + stack_args) + padding;
+            state->stack_depth -= count;
+            state->args_pending = true;
+            break;
+        }
+        case SM_CALL:
+            if(!state->args_pending){
+                fprintf(stderr, "ERROR: CALL requires ARGS.\n");
+                return false;
+            }
+            fprintf(out_file, "    call %.*s\n", Print_String(instr.fn_name));
+            if(state->call_cleanup_bytes){
+                fprintf(out_file, "    add rsp, %ld\n", state->call_cleanup_bytes);
+            }
+            fprintf(out_file, "    push rax\n");
+            state->stack_depth++;
+            state->args_pending = false;
+            state->call_cleanup_bytes = 0;
+            break;
+        case SM_DROP:
+            fprintf(out_file, "    add rsp, 8\n");
+            state->stack_depth--;
             break;
         case SM_ADD:
         case SM_SUB:
         case SM_MUL:
         case SM_DIV:
         case SM_MOD:
+            state->stack_depth--;
             // The right operand is on top of the stack.
             fprintf(out_file, "    pop rcx\n    pop rax\n");
             switch(instr.kind){
@@ -125,9 +195,10 @@ bool generate_asm(SM_Instr_List sm_program, FILE *out_file)
     }
 
     generate_preamble(out_file);
+    ASM_State state = {0};
 
     for(long i = 0; i < sm_program.count; i++){
-        if(!generate_asm_for_sm_instr(sm_program.items[i], out_file)){
+        if(!generate_asm_for_sm_instr(sm_program.items[i], out_file, &state)){
             return false;
         }
     }

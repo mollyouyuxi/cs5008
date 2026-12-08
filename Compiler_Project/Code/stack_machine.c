@@ -9,18 +9,22 @@ typedef enum SM_Kind{
     SM_SUB,
     SM_MUL,
     SM_DIV,
-    SM_MOD
+    SM_MOD,
+    SM_ARGS,
+    SM_CALL,
+    SM_DROP
 }SM_Kind;
 
 typedef struct SM_Instr{
     SM_Kind kind;
     int local_var_count; // Used by SM_FN to reserve local storage.
-    long param_count; // Function parameter count (currently zero).
+    long param_count; // Function parameter count.
 
     union{
     String fn_name;
     long int_value;
     int var_slot;
+    long arg_count;
     };
 
 }SM_Instr;
@@ -73,10 +77,10 @@ void Print_SM_Instr(SM_Instr sm_instr){
             printf("ADD\n");
             break;
         case SM_LOAD_LOCAL:
-            printf("LOAD %d\n", sm_instr.var_slot);
+            printf("LOAD %d\n", sm_instr.var_slot+1);
             break;
         case SM_STORE_LOCAL:
-            printf("STORE %d\n", sm_instr.var_slot);
+            printf("STORE %d\n", sm_instr.var_slot+1);
             break;
         case SM_SUB:
             printf("SUB\n");
@@ -89,6 +93,15 @@ void Print_SM_Instr(SM_Instr sm_instr){
             break;
         case SM_MOD:
             printf("MOD\n");
+            break;
+        case SM_ARGS:
+            printf("ARGS %ld\n", sm_instr.arg_count);
+            break;
+        case SM_CALL:
+            printf("CALL %.*s\n", Print_String(sm_instr.fn_name));
+            break;
+        case SM_DROP:
+            printf("DROP\n");
             break;
         default:
             fprintf(stderr, "Error: Unknown stack-machine instruction kind %d.\n",
@@ -182,6 +195,18 @@ SM_Instr Make_SM_Mod(void){
     return result;
 }
 
+SM_Instr Make_SM_Args(long arg_count){
+    return (SM_Instr){.kind = SM_ARGS, .arg_count = arg_count};
+}
+
+SM_Instr Make_SM_Call(String fn_name){
+    return (SM_Instr){.kind = SM_CALL, .fn_name = fn_name};
+}
+
+SM_Instr Make_SM_Drop(void){
+    return (SM_Instr){.kind = SM_DROP};
+}
+
 void Generate_SM_Expr(SM_Instr_List *list, AST_Node *expr){
     
     if(expr == NULL){
@@ -196,6 +221,15 @@ void Generate_SM_Expr(SM_Instr_List *list, AST_Node *expr){
 
     if(expr->kind == AST_IDENT){
         SM_Instr_Append(list, Make_SM_Load_Local(expr->ident.var_slot));
+        return;
+    }
+
+    if(expr->kind == AST_CALL){
+        for(AST_Node *arg = expr->call.args.head; arg != NULL; arg = arg->next){
+            Generate_SM_Expr(list, arg);
+        }
+        SM_Instr_Append(list, Make_SM_Args(expr->call.args.count));
+        SM_Instr_Append(list, Make_SM_Call(expr->call.name));
         return;
     }
 
@@ -278,6 +312,10 @@ SM_Instr_List generate_Stack_Machine_Instr(AST_Node *ast){
                 case AST_RETURN:
                     Generate_SM_Expr(&result, stmt->return_expr);
                     SM_Instr_Append(&result, Make_SM_Return());
+                    break;
+                case AST_CALL_STMT:
+                    Generate_SM_Expr(&result, stmt->call_expr);
+                    SM_Instr_Append(&result, Make_SM_Drop());
                     break;
                 default:
                     fprintf(stderr, "Error: Unsupported statement kind %d.\n", stmt->kind);

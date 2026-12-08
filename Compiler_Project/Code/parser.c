@@ -9,7 +9,10 @@ typedef enum AST_Kind {
     AST_TYPE,
     AST_LET,
     AST_SET,
-    AST_IDENT
+    AST_IDENT,
+    AST_PARAM,
+    AST_CALL,
+    AST_CALL_STMT
 } AST_Kind;
 
 const char *ast_kind_as_cstr(AST_Kind kind)
@@ -26,7 +29,10 @@ const char *ast_kind_as_cstr(AST_Kind kind)
     case AST_LET: return "LET";
     case AST_SET: return "SET";
     case AST_IDENT: return "IDENTIFIER";
-	default:          return "UNKNOWN (ERROR!)";
+    case AST_PARAM: return "PARAMETER";
+    case AST_CALL: return "CALL";
+    case AST_CALL_STMT: return "CALL_STATEMENT";
+	default: return "UNKNOWN (ERROR!)";
 	}
 }
 
@@ -74,6 +80,20 @@ typedef struct AST_Ident_Data{
     int var_slot;
 }AST_Ident_Data;
 
+typedef struct AST_Param_Data{
+    String name;
+    Type type;
+    Loc loc;
+    int var_slot;
+} AST_Param_Data;
+
+typedef struct AST_Call_Data{
+    String name;
+    Loc loc;
+    AST_List args;
+    Type return_type;
+} AST_Call_Data;
+
 struct AST_Node{
     AST_Node *prev;
     AST_Node *next;
@@ -88,6 +108,9 @@ struct AST_Node{
         AST_Let_Data let;
         AST_Set_Data set;
         AST_Ident_Data ident;
+        AST_Param_Data param;
+        AST_Call_Data call;
+        AST_Node *call_expr; // Owned by AST_CALL_STMT; its result is discarded.
     };
 };
 
@@ -96,6 +119,7 @@ typedef struct Parser{
     long token_index;
     bool error_flag;
 
+    AST_List *fns;
     Symbol_Table symbols;
     int next_var_slot;
 } Parser;
@@ -212,6 +236,13 @@ void Free_AST(AST_Node *node){
         case AST_SET:
             Free_AST(node->set.value);
             break;
+        case AST_CALL:
+            Free_AST_List(&node->call.args);
+            break;
+        case AST_CALL_STMT:
+            Free_AST(node->call_expr);
+            break;
+        case AST_PARAM:
         case AST_IDENT:
         case AST_TYPE:
         case AST_INTEGER:
@@ -236,7 +267,20 @@ int get_Precedence(Token_Kind kind){
     
 } 
 
+// Helper method that lookup functions
+AST_Node *lookup_function(Parser *parser, String name){
+    for(AST_Node *fn = parser->fns->head;
+        fn != NULL;
+        fn = fn->next){
+        if(String_Equals(fn->fn.name, name)){
+            return fn;
+        }
+    }
+    return NULL;
+}
+
 AST_Node *parse_Expr(Parser *parser, int min_prec);
+AST_Node *parse_Call(Parser *parser);
 
 AST_Node* parse_Primary(Parser *parser){
     Token *token = Parser_Peek(parser, 0);
@@ -246,6 +290,9 @@ AST_Node* parse_Primary(Parser *parser){
         parser->token_index++;
         return node;
     }else if(token->token_kind == TOKEN_IDENT){
+        if(Parser_Peek(parser, 1)->token_kind == TOKEN_OPEN_PAREN){
+            return parse_Call(parser);
+        }
         Symbol_Data *symbol = lookup_symbol(&parser->symbols, token->source);
         if(symbol == NULL){
             parser_Error(parser, token, "Variable has not been declared.\n");
@@ -404,13 +451,20 @@ AST_Node* parse_Statement(Parser *parser){
         parser_Error(parser, token, "Expected a Keyword kind Token.\n");
         return Make_AST_Node(AST_NONE);
     }
-    // Undo: other statements, eg: call_stmt, let, set, etc,.
     if(token->token_data.keyword == KEYWORD_RETURN){
         return parse_Return(parser);
     }else if(token->token_data.keyword == KEYWORD_LET){
         return parse_Let(parser);
     }else if(token->token_data.keyword == KEYWORD_SET){
         return parse_Set(parser);
+    }else if(token->token_data.keyword == KEYWORD_CALL){
+        Parser_Expect_Keyword(parser, KEYWORD_CALL);
+        if(parser->error_flag){
+            return Make_AST_Node(AST_NONE);
+        }
+        AST_Node *node = Make_AST_Node(AST_CALL_STMT);
+        node->call_expr = parse_Call(parser);
+        return node;
     }else{
         parser_Error(parser, token, "Unsupported Keyword Token.\n");
         return Make_AST_Node(AST_NONE);
@@ -437,6 +491,13 @@ AST_List parse_Block(Parser *parser){
     return list;
 }
 
+
+// Release the current function's symbol table while preserving its AST.
+AST_Node *finish_parse_Fn(Parser *parser, AST_Node *node){
+    free_symbol_table(&parser->symbols);
+    return node;
+}
+
 AST_Node* parse_Fn(Parser *parser){
     AST_Node *node = Make_AST_Node(AST_FN);
     Parser_Expect_Keyword(parser, KEYWORD_FN);
@@ -449,32 +510,99 @@ AST_Node* parse_Fn(Parser *parser){
     Parser_Expect_Token(parser, TOKEN_OPEN_PAREN);
     if(parser->error_flag) return node;
 
-    // TODO: None-Empty Parameter List
+    parser->symbols = make_symbol_table(16);
+    parser->next_var_slot = 0;
+
+    // If next token is note close parenthese, expecting none-empty parameter lists
+    if(Parser_Peek(parser, 0)->token_kind != TOKEN_CLOSE_PAREN){
+        while(true){
+            Token *param_name = Parser_Expect_Token(parser, TOKEN_IDENT);
+            if(parser->error_flag) return finish_parse_Fn(parser, node);
+            Parser_Expect_Token(parser, TOKEN_COLON);
+            if(parser->error_flag) return finish_parse_Fn(parser, node);
+            Token *type = Parser_Expect_Token(parser, TOKEN_TYPE);
+            if(parser->error_flag) return finish_parse_Fn(parser, node);
+
+            Symbol_Data data = {
+                .variable_slot = parser->next_var_slot,
+                .type = type->token_data.type,
+                .loc = param_name->loc,
+            };
+            if(!insert_symbol(&parser->symbols, param_name->source, data)){
+                parser_Error(parser, param_name, "Parameter has already been declared.\n");
+                return finish_parse_Fn(parser, node);
+            }
+            // Parses the parameter lists and stores it 
+            AST_Node *param = Make_AST_Node(AST_PARAM);
+            param->param.name = param_name->source;
+            param->param.type = type->token_data.type;
+            param->param.loc = param_name->loc;
+            param->param.var_slot = parser->next_var_slot;
+            AST_List_Append(&node->fn.param, param);
+            parser->next_var_slot++;
+
+            if(Parser_Peek(parser, 0)->token_kind != TOKEN_COMMA) break;
+            parser->token_index++;
+        }
+    }
+
+    Parser_Expect_Token(parser, TOKEN_CLOSE_PAREN);
+    if(parser->error_flag) return finish_parse_Fn(parser, node);
+
+    Token *token_next = Parser_Peek(parser, 0);
+    if(token_next->token_kind == TOKEN_ARROW){
+        parser->token_index++;
+        Token *token_rtntype = Parser_Expect_Token(parser, TOKEN_TYPE);
+        if(parser->error_flag) return finish_parse_Fn(parser, node);
+        node->fn.return_type = token_rtntype->token_data.type;
+    }
+
+    node->fn.body = parse_Block(parser);
+    node->fn.local_var_count = parser->next_var_slot;
+
+    return finish_parse_Fn(parser, node);
+}
+
+
+// Parse CALL 
+AST_Node* parse_Call(Parser *parser){
+    AST_Node *node = Make_AST_Node(AST_CALL);
+    // Expect the function name
+    Token *fn_name = Parser_Expect_Token(parser, TOKEN_IDENT);
+    if(parser->error_flag) return node;
+    AST_Node *fn = lookup_function(parser, fn_name->source);
+    if(fn == NULL){
+        parser_Error(parser, fn_name, "Function has not been declared.\n");
+        return node;
+    }
+    node->call.name = fn_name->source;
+    node->call.loc = fn_name->loc;
+    node->call.return_type = fn->fn.return_type;
+
+    Parser_Expect_Token(parser, TOKEN_OPEN_PAREN);
+    if(parser->error_flag) return node;
+
+    if(Parser_Peek(parser, 0)->token_kind != TOKEN_CLOSE_PAREN){
+        while(true){
+            AST_Node *arg = parse_Expr(parser, 0);
+            AST_List_Append(&node->call.args, arg);
+            if(parser->error_flag) return node;
+
+            if(Parser_Peek(parser, 0)->token_kind != TOKEN_COMMA) break;
+            parser->token_index++;
+        }
+    }
 
     Parser_Expect_Token(parser, TOKEN_CLOSE_PAREN);
     if(parser->error_flag) return node;
 
-    Token *token_next = Parser_Peek(parser,0);
-    if(token_next->token_kind == TOKEN_ARROW){
-        parser->token_index++;
-        Token *token_rtntype = Parser_Expect_Token(parser, TOKEN_TYPE);
-        if(parser->error_flag) return node;
-        node->fn.return_type = token_rtntype->token_data.type;
+    if(node->call.args.count != fn->fn.param.count){
+        parser_Error(parser, fn_name, "Incorrect number of arguments.\n");
     }
-
-    // Generate Symbol table for its variables
-    parser->symbols = make_symbol_table(16);
-    parser->next_var_slot = 0;
-    AST_List fn_body = parse_Block(parser);
-    node->fn.body = fn_body;
-    node->fn.local_var_count = parser->next_var_slot;
-    free_symbol_table(&parser->symbols);
-
     return node;
-    
 }
 
-// The lexer supplies an EOF-terminated token array.
+
 Parse_Result parse_Program(Token_Array tokens){
     Parser parser = {
         .token_arr = tokens,
@@ -487,6 +615,7 @@ Parse_Result parse_Program(Token_Array tokens){
         .ast = Make_AST_Node(AST_PROGRAM),
         .success = false
     };
+    parser.fns = &result.ast->program;
     Token *token = Parser_Peek(&parser,0);
     while(token->token_kind != TOKEN_EOF){
         AST_Node *node_fn = parse_Fn(&parser);
@@ -577,6 +706,29 @@ void print_ast_with_indent(AST_Node *node, int depth){
             break;
         case AST_IDENT:
             printf("%*sidentifier %.*s\n", 2 * depth, "", Print_String(node->ident.name));
+            break;
+        case AST_PARAM:
+            printf("%*sparameter %.*s: ", 2 * depth, "", Print_String(node->param.name));
+            switch(node->param.type){
+                case TYPE_INT: printf("int"); break;
+                case TYPE_STR: printf("str"); break;
+                case TYPE_BOOL: printf("bool"); break;
+                case TYPE_NONE: printf("<missing type>"); break;
+                default: printf("<unknown type>"); break;
+            }
+            printf(" (slot %d)\n", node->param.var_slot);
+            break;
+        case AST_CALL:
+            printf("%*scall %.*s\n", 2 * depth, "", Print_String(node->call.name));
+            printf("%*sarguments%s\n", 2 * (depth + 1), "",
+                   node->call.args.head == NULL ? ": []" : ":");
+            for(AST_Node *arg = node->call.args.head; arg != NULL; arg = arg->next){
+                print_ast_with_indent(arg, depth + 2);
+            }
+            break;
+        case AST_CALL_STMT:
+            printf("%*scall statement (discard result)\n", 2 * depth, "");
+            print_ast_with_indent(node->call_expr, depth + 1);
             break;
         case AST_NONE:
             printf("%*sAST_NONE (invalid node)\n", 2 * depth, "");
