@@ -51,6 +51,8 @@ bool generate_asm_for_fn(AST_Node *fn_node, FILE *out_file)
 
 
 typedef struct ASM_State {
+    // Save the stack depth expected at each label
+    long *label_depths;
     long stack_depth;
     long call_cleanup_bytes;
     bool args_pending;
@@ -107,6 +109,46 @@ bool generate_asm_for_sm_instr(SM_Instr instr, FILE *out_file, ASM_State *state)
             state->stack_depth = 0;
             fprintf(out_file, "    pop rax\n    mov rsp, rbp\n    pop rbp\n    ret\n");
             break;
+        // Restore the depth from the branch that reaches this label
+        case SM_LABEL:
+            if(state->label_depths[instr.label_id] >= 0){
+                state->stack_depth = state->label_depths[instr.label_id];
+            }else{
+                state->label_depths[instr.label_id] = state->stack_depth;
+            }
+            fprintf(out_file, ".L%ld:\n", instr.label_id);
+            break;
+        // Save the current depth before the unconditional jump
+        case SM_JUMP:
+            state->label_depths[instr.label_id] = state->stack_depth;
+            fprintf(out_file, "    jmp .L%ld\n", instr.label_id);
+            break;
+        // Pop the condition and jump if its value is zero
+        case SM_JUMP_IF_FALSE:
+            state->stack_depth--;
+            state->label_depths[instr.label_id] = state->stack_depth;
+            fprintf(out_file, "    pop rax\n    test rax, rax\n    jz .L%ld\n", instr.label_id);
+            break;
+        // These comparisons leave one boolean value on the stack
+        case SM_EQUAL:
+        case SM_NOT_EQUAL:
+        case SM_LESS_THAN:
+        case SM_LESS_THAN_OR_EQUAL:
+        case SM_GREATER_THAN:
+        case SM_GREATER_THAN_OR_EQUAL: {
+            // Choose the signed comparison instruction
+            const char *op = instr.kind == SM_EQUAL ? "sete" :
+                             instr.kind == SM_NOT_EQUAL ? "setne" :
+                             instr.kind == SM_LESS_THAN ? "setl" :
+                             instr.kind == SM_LESS_THAN_OR_EQUAL ? "setle" :
+                             instr.kind == SM_GREATER_THAN ? "setg" : "setge";
+            state->stack_depth--;
+            // Pop right first, then compare left with right
+            fprintf(out_file, "    pop rcx\n    pop rax\n    cmp rax, rcx\n");
+            // Extend the 0 or 1 in al before pushing the result
+            fprintf(out_file, "    %s al\n    movzx rax, al\n    push rax\n", op);
+            break;
+        }
         case SM_ARGS: {
             long count = instr.arg_count;
             if(count < 0 || count > state->stack_depth){
@@ -196,12 +238,21 @@ bool generate_asm(SM_Instr_List sm_program, FILE *out_file)
 
     generate_preamble(out_file);
     ASM_State state = {0};
+    if(sm_program.next_label_id > 0){
+        state.label_depths = malloc(sm_program.next_label_id * sizeof(long));
+        if(state.label_depths == NULL) return false;
+        // A depth of -1 means this label has not been reached yet
+        for(long i = 0; i < sm_program.next_label_id; i++) state.label_depths[i] = -1;
+    }
 
     for(long i = 0; i < sm_program.count; i++){
         if(!generate_asm_for_sm_instr(sm_program.items[i], out_file, &state)){
+            free(state.label_depths);
             return false;
         }
     }
 	
+    // Release the label information after generating the program
+    free(state.label_depths);
 	return ferror(out_file) == 0;
 }

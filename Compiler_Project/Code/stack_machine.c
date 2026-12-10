@@ -10,6 +10,15 @@ typedef enum SM_Kind{
     SM_MUL,
     SM_DIV,
     SM_MOD,
+    SM_EQUAL,
+    SM_NOT_EQUAL,
+    SM_LESS_THAN,
+    SM_LESS_THAN_OR_EQUAL,
+    SM_GREATER_THAN,
+    SM_GREATER_THAN_OR_EQUAL,
+    SM_LABEL,
+    SM_JUMP,
+    SM_JUMP_IF_FALSE,
     SM_ARGS,
     SM_CALL,
     SM_DROP
@@ -25,11 +34,14 @@ typedef struct SM_Instr{
     long int_value;
     int var_slot;
     long arg_count;
+    long label_id;
     };
 
 }SM_Instr;
 
 typedef struct SM_Instr_List{
+    // Give each label a different number, including nested statements
+    long next_label_id;
     SM_Instr *items;
     long count;
     long capacity;
@@ -77,10 +89,10 @@ void Print_SM_Instr(SM_Instr sm_instr){
             printf("ADD\n");
             break;
         case SM_LOAD_LOCAL:
-            printf("LOAD %d\n", sm_instr.var_slot+1);
+            printf("LOAD %d\n", sm_instr.var_slot + 1);
             break;
         case SM_STORE_LOCAL:
-            printf("STORE %d\n", sm_instr.var_slot+1);
+            printf("STORE %d\n", sm_instr.var_slot + 1);
             break;
         case SM_SUB:
             printf("SUB\n");
@@ -93,6 +105,33 @@ void Print_SM_Instr(SM_Instr sm_instr){
             break;
         case SM_MOD:
             printf("MOD\n");
+            break;
+        case SM_EQUAL:
+            printf("EQUAL\n");
+            break;
+        case SM_NOT_EQUAL:
+            printf("NOT_EQUAL\n");
+            break;
+        case SM_LESS_THAN:
+            printf("LESS_THAN\n");
+            break;
+        case SM_LESS_THAN_OR_EQUAL:
+            printf("LESS_THAN_OR_EQUAL\n");
+            break;
+        case SM_GREATER_THAN:
+            printf("GREATER_THAN\n");
+            break;
+        case SM_GREATER_THAN_OR_EQUAL:
+            printf("GREATER_THAN_OR_EQUAL\n");
+            break;
+        case SM_LABEL:
+            printf("LABEL L%ld\n", sm_instr.label_id);
+            break;
+        case SM_JUMP:
+            printf("JUMP L%ld\n", sm_instr.label_id);
+            break;
+        case SM_JUMP_IF_FALSE:
+            printf("JUMP_IF_FALSE L%ld\n", sm_instr.label_id);
             break;
         case SM_ARGS:
             printf("ARGS %ld\n", sm_instr.arg_count);
@@ -195,6 +234,42 @@ SM_Instr Make_SM_Mod(void){
     return result;
 }
 
+SM_Instr Make_SM_Equal(void){
+    return (SM_Instr){.kind = SM_EQUAL};
+}
+
+SM_Instr Make_SM_Not_Equal(void){
+    return (SM_Instr){.kind = SM_NOT_EQUAL};
+}
+
+SM_Instr Make_SM_Less_Than(void){
+    return (SM_Instr){.kind = SM_LESS_THAN};
+}
+
+SM_Instr Make_SM_Less_Than_Or_Equal(void){
+    return (SM_Instr){.kind = SM_LESS_THAN_OR_EQUAL};
+}
+
+SM_Instr Make_SM_Greater_Than(void){
+    return (SM_Instr){.kind = SM_GREATER_THAN};
+}
+
+SM_Instr Make_SM_Greater_Than_Or_Equal(void){
+    return (SM_Instr){.kind = SM_GREATER_THAN_OR_EQUAL};
+}
+
+SM_Instr Make_SM_Label(long label_id){
+    return (SM_Instr){.kind = SM_LABEL, .label_id = label_id};
+}
+
+SM_Instr Make_SM_Jump(long label_id){
+    return (SM_Instr){.kind = SM_JUMP, .label_id = label_id};
+}
+
+SM_Instr Make_SM_Jump_If_False(long label_id){
+    return (SM_Instr){.kind = SM_JUMP_IF_FALSE, .label_id = label_id};
+}
+
 SM_Instr Make_SM_Args(long arg_count){
     return (SM_Instr){.kind = SM_ARGS, .arg_count = arg_count};
 }
@@ -238,6 +313,35 @@ void Generate_SM_Expr(SM_Instr_List *list, AST_Node *expr){
         exit(1);
     }
 
+    // Use jumps so the right side is only evaluated when needed
+    if(expr->binop.operator == TOKEN_LOGICAL_AND || expr->binop.operator == TOKEN_LOGICAL_OR){
+        // Save one label for the false branch and one for the end
+        long branch = list->next_label_id++;
+        long end = list->next_label_id++;
+        Generate_SM_Expr(list, expr->binop.lhs);
+        SM_Instr_Append(list, Make_SM_Jump_If_False(branch));
+        // For OR, a true left side already gives the result
+        if(expr->binop.operator == TOKEN_LOGICAL_OR){
+            SM_Instr_Append(list, Make_SM_Push(1));
+            SM_Instr_Append(list, Make_SM_Jump(end));
+            // The left side is false, now check the right side
+            SM_Instr_Append(list, Make_SM_Label(branch));
+            Generate_SM_Expr(list, expr->binop.rhs);
+            // Compare with zero to make the result either 0 or 1
+            SM_Instr_Append(list, Make_SM_Push(0));
+            SM_Instr_Append(list, Make_SM_Not_Equal());
+        }else{
+            Generate_SM_Expr(list, expr->binop.rhs);
+            SM_Instr_Append(list, Make_SM_Push(0));
+            SM_Instr_Append(list, Make_SM_Not_Equal());
+            SM_Instr_Append(list, Make_SM_Jump(end));
+            SM_Instr_Append(list, Make_SM_Label(branch));
+            SM_Instr_Append(list, Make_SM_Push(0));
+        }
+        SM_Instr_Append(list, Make_SM_Label(end));
+        return;
+    }
+
     // If not integer node, generate the lhs and rhs subtree
     Generate_SM_Expr(list, expr->binop.lhs);
 
@@ -261,6 +365,24 @@ void Generate_SM_Expr(SM_Instr_List *list, AST_Node *expr){
         case TOKEN_MODULO:  
             instr = Make_SM_Mod(); 
             break;
+        case TOKEN_EQUAL:
+            instr = Make_SM_Equal();
+            break;
+        case TOKEN_NOT_EQUAL:
+            instr = Make_SM_Not_Equal();
+            break;
+        case TOKEN_LESS:
+            instr = Make_SM_Less_Than();
+            break;
+        case TOKEN_LESS_EQUAL:
+            instr = Make_SM_Less_Than_Or_Equal();
+            break;
+        case TOKEN_GREATER:
+            instr = Make_SM_Greater_Than();
+            break;
+        case TOKEN_GREATER_EQUAL:
+            instr = Make_SM_Greater_Than_Or_Equal();
+            break;
         default:
             fprintf(stderr, "Error: Unsupported binary operator %d.\n",
                     expr->binop.operator);
@@ -268,6 +390,58 @@ void Generate_SM_Expr(SM_Instr_List *list, AST_Node *expr){
     }
 
     SM_Instr_Append(list, instr);
+}
+
+// Generate instructions for each statement, including nested bodies
+void Generate_SM_Body(SM_Instr_List *list, AST_List body){
+    for(AST_Node *stmt = body.head; stmt != NULL; stmt = stmt->next){
+            switch(stmt->kind){
+                case AST_LET:
+                    // SM_FN reserves every slot, even without an initializer.
+                    if(stmt->let.initializer != NULL){
+                        Generate_SM_Expr(list, stmt->let.initializer);
+                        SM_Instr_Append(list, Make_SM_Store_Local(stmt->let.var_slot));
+                    }
+                    break;
+                case AST_SET:
+                    Generate_SM_Expr(list, stmt->set.value);
+                    SM_Instr_Append(list, Make_SM_Store_Local(stmt->set.var_slot));
+                    break;
+                case AST_RETURN:
+                    Generate_SM_Expr(list, stmt->return_expr);
+                    SM_Instr_Append(list, Make_SM_Return());
+                    break;
+                case AST_CALL_STMT:
+                    Generate_SM_Expr(list, stmt->call_expr);
+                    SM_Instr_Append(list, Make_SM_Drop());
+                    break;
+                // Skip the if body when the condition is false
+                case AST_IF: {
+                    long end = list->next_label_id++;
+                    Generate_SM_Expr(list, stmt->if_stmt.cond);
+                    SM_Instr_Append(list, Make_SM_Jump_If_False(end));
+                    Generate_SM_Body(list, stmt->if_stmt.cond_Body);
+                    SM_Instr_Append(list, Make_SM_Label(end));
+                    break;
+                }
+                // Mark the start so the loop can check its condition again
+                case AST_WHILE: {
+                    long start = list->next_label_id++;
+                    long end = list->next_label_id++;
+                    SM_Instr_Append(list, Make_SM_Label(start));
+                    Generate_SM_Expr(list, stmt->while_stmt.cond);
+                    SM_Instr_Append(list, Make_SM_Jump_If_False(end));
+                    Generate_SM_Body(list, stmt->while_stmt.cond_Body);
+                    // After the body, jump back to the condition
+                    SM_Instr_Append(list, Make_SM_Jump(start));
+                    SM_Instr_Append(list, Make_SM_Label(end));
+                    break;
+                }
+                default:
+                    fprintf(stderr, "Error: Unsupported statement kind %d.\n", stmt->kind);
+                    exit(1);
+            }
+    }
 }
 
 SM_Instr_List generate_Stack_Machine_Instr(AST_Node *ast){
@@ -294,35 +468,7 @@ SM_Instr_List generate_Stack_Machine_Instr(AST_Node *ast){
         SM_Instr_Append(&result, Make_SM_Fn(fn->fn.name, fn->fn.local_var_count,
                                          fn->fn.param.count));
 
-        // Generate the SM instruction for function body
-        AST_Node *stmt = fn->fn.body.head;
-        while(stmt != NULL){
-            switch(stmt->kind){
-                case AST_LET:
-                    // SM_FN reserves every slot, even without an initializer.
-                    if(stmt->let.initializer != NULL){
-                        Generate_SM_Expr(&result, stmt->let.initializer);
-                        SM_Instr_Append(&result, Make_SM_Store_Local(stmt->let.var_slot));
-                    }
-                    break;
-                case AST_SET:
-                    Generate_SM_Expr(&result, stmt->set.value);
-                    SM_Instr_Append(&result, Make_SM_Store_Local(stmt->set.var_slot));
-                    break;
-                case AST_RETURN:
-                    Generate_SM_Expr(&result, stmt->return_expr);
-                    SM_Instr_Append(&result, Make_SM_Return());
-                    break;
-                case AST_CALL_STMT:
-                    Generate_SM_Expr(&result, stmt->call_expr);
-                    SM_Instr_Append(&result, Make_SM_Drop());
-                    break;
-                default:
-                    fprintf(stderr, "Error: Unsupported statement kind %d.\n", stmt->kind);
-                    exit(1);
-            }
-            stmt = stmt->next;
-        }
+        Generate_SM_Body(&result, fn->fn.body);
 
         SM_Instr_Append(&result, Make_SM_End_Fn(fn->fn.name));
         fn = fn->next;

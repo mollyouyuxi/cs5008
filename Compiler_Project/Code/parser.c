@@ -12,7 +12,9 @@ typedef enum AST_Kind {
     AST_IDENT,
     AST_PARAM,
     AST_CALL,
-    AST_CALL_STMT
+    AST_CALL_STMT,
+    AST_IF,
+    AST_WHILE
 } AST_Kind;
 
 const char *ast_kind_as_cstr(AST_Kind kind)
@@ -32,6 +34,8 @@ const char *ast_kind_as_cstr(AST_Kind kind)
     case AST_PARAM: return "PARAMETER";
     case AST_CALL: return "CALL";
     case AST_CALL_STMT: return "CALL_STATEMENT";
+    case AST_IF: return "IF";
+    case AST_WHILE: return "WHILE";
 	default: return "UNKNOWN (ERROR!)";
 	}
 }
@@ -94,6 +98,18 @@ typedef struct AST_Call_Data{
     Type return_type;
 } AST_Call_Data;
 
+// Store the condition and statements inside the if body
+typedef struct AST_IF_Data{
+    AST_Node *cond;
+    AST_List cond_Body;
+} AST_IF_Data;
+
+// Store the condition and statements inside the while body
+typedef struct AST_WHILE_Data{
+    AST_Node *cond;
+    AST_List cond_Body;
+} AST_WHILE_Data;
+
 struct AST_Node{
     AST_Node *prev;
     AST_Node *next;
@@ -111,6 +127,8 @@ struct AST_Node{
         AST_Param_Data param;
         AST_Call_Data call;
         AST_Node *call_expr; // Owned by AST_CALL_STMT; its result is discarded.
+        AST_IF_Data if_stmt;
+        AST_WHILE_Data while_stmt;
     };
 };
 
@@ -120,6 +138,8 @@ typedef struct Parser{
     bool error_flag;
 
     AST_List *fns;
+    // Keep the current function for recursive calls
+    AST_Node *current_fn;
     Symbol_Table symbols;
     int next_var_slot;
 } Parser;
@@ -248,19 +268,43 @@ void Free_AST(AST_Node *node){
         case AST_INTEGER:
         case AST_NONE:
             break;
+        // Free both the condition and the body nodes
+        case AST_IF:
+            Free_AST(node->if_stmt.cond);
+            Free_AST_List(&node->if_stmt.cond_Body);
+            break;
+        case AST_WHILE:
+            Free_AST(node->while_stmt.cond);
+            Free_AST_List(&node->while_stmt.cond_Body);
+            break;            
     }
     free(node);
 }
 
 int get_Precedence(Token_Kind kind){
     switch(kind){
+
+        case TOKEN_LOGICAL_OR:
+
+            return 1;
+        case TOKEN_LOGICAL_AND:  
+
+            return 2;
+        // All comparison operators have the same precedence
+        case TOKEN_EQUAL:
+        case TOKEN_NOT_EQUAL:
+        case TOKEN_LESS:
+        case TOKEN_LESS_EQUAL:
+        case TOKEN_GREATER:
+        case TOKEN_GREATER_EQUAL:
+            return 3;
         case TOKEN_PLUS:
         case TOKEN_MINUS:
-            return 1;
+            return 4;
         case TOKEN_MULTIPLY:
         case TOKEN_DIVIDE:
         case TOKEN_MODULO:
-            return 2;
+            return 5;
         default:
             return -1;
     }
@@ -269,6 +313,13 @@ int get_Precedence(Token_Kind kind){
 
 // Helper method that lookup functions
 AST_Node *lookup_function(Parser *parser, String name){
+    // Recursive function calls 
+    if(parser->current_fn != NULL 
+        && String_Equals(parser->current_fn->fn.name, name)){
+            return parser->current_fn;
+        }
+
+
     for(AST_Node *fn = parser->fns->head;
         fn != NULL;
         fn = fn->next){
@@ -445,6 +496,58 @@ AST_Node* parse_Return(Parser *parser){
     return node;
 }
 
+AST_Node* parse_Statement(Parser *parser);
+AST_List parse_Block(Parser *parser);
+
+// Helper method that can parse either a single statement or a block
+// which can be used both by if and while statement
+AST_List parse_Stm_Or_Block(Parser *parser){
+    // If the body starts with a brace, parse the whole block
+    if(Parser_Peek(parser, 0)->token_kind == TOKEN_OPEN_BRACE){
+        return parse_Block(parser);
+    }
+    // Parse single statement
+    AST_List body = {0};
+    AST_List_Append(&body, parse_Statement(parser));
+    return body;
+}
+
+AST_Node* parse_If(Parser *parser){
+    AST_Node *result = Make_AST_Node(AST_IF);
+
+    Parser_Expect_Keyword(parser, KEYWORD_IF);
+    if(parser->error_flag){
+        return result;
+    }
+
+    // Parse the condition before reading the if body
+    result->if_stmt.cond = parse_Expr(parser, 0);
+        if(parser->error_flag){
+        return result;
+    }
+
+    result->if_stmt.cond_Body = parse_Stm_Or_Block(parser);
+    return result;
+}
+
+AST_Node* parse_While(Parser *parser){
+    AST_Node *result = Make_AST_Node(AST_WHILE);
+        Parser_Expect_Keyword(parser, KEYWORD_WHILE);
+    if(parser->error_flag){
+        return result;
+    }
+
+    // Save the condition so the loop can check it each time
+    result->while_stmt.cond = parse_Expr(parser, 0);
+        if(parser->error_flag){
+        return result;
+    }
+
+    result->while_stmt.cond_Body = parse_Stm_Or_Block(parser);
+    return result;
+
+}
+
 AST_Node* parse_Statement(Parser *parser){
     Token *token = Parser_Peek(parser,0);
     if(token->token_kind != TOKEN_KEYWORD){
@@ -465,6 +568,10 @@ AST_Node* parse_Statement(Parser *parser){
         AST_Node *node = Make_AST_Node(AST_CALL_STMT);
         node->call_expr = parse_Call(parser);
         return node;
+    }else if(token->token_data.keyword == KEYWORD_IF){
+        return parse_If(parser);
+    }else if(token->token_data.keyword == KEYWORD_WHILE){
+        return parse_While(parser);
     }else{
         parser_Error(parser, token, "Unsupported Keyword Token.\n");
         return Make_AST_Node(AST_NONE);
@@ -491,10 +598,11 @@ AST_List parse_Block(Parser *parser){
     return list;
 }
 
-
 // Release the current function's symbol table while preserving its AST.
 AST_Node *finish_parse_Fn(Parser *parser, AST_Node *node){
     free_symbol_table(&parser->symbols);
+    // Finished this function, clear the recursive lookup
+    parser->current_fn = NULL;
     return node;
 }
 
@@ -513,7 +621,6 @@ AST_Node* parse_Fn(Parser *parser){
     parser->symbols = make_symbol_table(16);
     parser->next_var_slot = 0;
 
-    // If next token is note close parenthese, expecting none-empty parameter lists
     if(Parser_Peek(parser, 0)->token_kind != TOKEN_CLOSE_PAREN){
         while(true){
             Token *param_name = Parser_Expect_Token(parser, TOKEN_IDENT);
@@ -532,7 +639,7 @@ AST_Node* parse_Fn(Parser *parser){
                 parser_Error(parser, param_name, "Parameter has already been declared.\n");
                 return finish_parse_Fn(parser, node);
             }
-            // Parses the parameter lists and stores it 
+
             AST_Node *param = Make_AST_Node(AST_PARAM);
             param->param.name = param_name->source;
             param->param.type = type->token_data.type;
@@ -557,14 +664,14 @@ AST_Node* parse_Fn(Parser *parser){
         node->fn.return_type = token_rtntype->token_data.type;
     }
 
+    // Parameters are ready, allow the body to call this function
+    parser->current_fn = node;
     node->fn.body = parse_Block(parser);
     node->fn.local_var_count = parser->next_var_slot;
 
     return finish_parse_Fn(parser, node);
 }
 
-
-// Parse CALL 
 AST_Node* parse_Call(Parser *parser){
     AST_Node *node = Make_AST_Node(AST_CALL);
     // Expect the function name
@@ -610,6 +717,7 @@ Parse_Result parse_Program(Token_Array tokens){
         .error_flag = false,
         .symbols = {0},
         .next_var_slot = 0,
+        .current_fn = NULL,
     };
     Parse_Result result = {
         .ast = Make_AST_Node(AST_PROGRAM),
@@ -729,6 +837,26 @@ void print_ast_with_indent(AST_Node *node, int depth){
         case AST_CALL_STMT:
             printf("%*scall statement (discard result)\n", 2 * depth, "");
             print_ast_with_indent(node->call_expr, depth + 1);
+            break;
+        case AST_IF:
+            printf("%*sif\n", 2 * depth, "");
+            printf("%*scondition:\n", 2 * (depth + 1), "");
+            print_ast_with_indent(node->if_stmt.cond, depth + 2);
+            printf("%*sbody%s\n", 2 * (depth + 1), "",
+                   node->if_stmt.cond_Body.head == NULL ? ": []" : ":");
+            for(AST_Node *stmt = node->if_stmt.cond_Body.head; stmt != NULL; stmt = stmt->next){
+                print_ast_with_indent(stmt, depth + 2);
+            }
+            break;
+        case AST_WHILE:
+            printf("%*swhile\n", 2 * depth, "");
+            printf("%*scondition:\n", 2 * (depth + 1), "");
+            print_ast_with_indent(node->while_stmt.cond, depth + 2);
+            printf("%*sbody%s\n", 2 * (depth + 1), "",
+                   node->while_stmt.cond_Body.head == NULL ? ": []" : ":");
+            for(AST_Node *stmt = node->while_stmt.cond_Body.head; stmt != NULL; stmt = stmt->next){
+                print_ast_with_indent(stmt, depth + 2);
+            }
             break;
         case AST_NONE:
             printf("%*sAST_NONE (invalid node)\n", 2 * depth, "");
