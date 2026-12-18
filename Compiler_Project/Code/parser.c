@@ -5,6 +5,7 @@ typedef enum AST_Kind {
     AST_FN,
     AST_RETURN,
     AST_INTEGER,
+    AST_STRING,
     AST_BINOP,
     AST_TYPE,
     AST_LET,
@@ -27,6 +28,7 @@ const char *ast_kind_as_cstr(AST_Kind kind)
 	case AST_TYPE:    return "TYPE";
 	case AST_RETURN:  return "RETURN";
 	case AST_INTEGER: return "INTEGER";
+    case AST_STRING: return "STRING";
     case AST_BINOP: return "BINOP";
     case AST_LET: return "LET";
     case AST_SET: return "SET";
@@ -114,12 +116,14 @@ struct AST_Node{
     AST_Node *prev;
     AST_Node *next;
     AST_Kind kind;
+    Type expr_type;
 
     union{
         AST_Fn_Data fn;
         AST_Binop_Data binop;
         AST_List program;
         long int_value;
+        String string_value;
         AST_Node *return_expr;
         AST_Let_Data let;
         AST_Set_Data set;
@@ -265,6 +269,7 @@ void Free_AST(AST_Node *node){
         case AST_PARAM:
         case AST_IDENT:
         case AST_TYPE:
+        case AST_STRING:
         case AST_INTEGER:
         case AST_NONE:
             break;
@@ -331,18 +336,25 @@ AST_Node *lookup_function(Parser *parser, String name){
 }
 
 AST_Node *parse_Expr(Parser *parser, int min_prec);
-AST_Node *parse_Call(Parser *parser);
+AST_Node *parse_Call(Parser *parser, bool as_statement);
 
 AST_Node* parse_Primary(Parser *parser){
     Token *token = Parser_Peek(parser, 0);
     if(token->token_kind == TOKEN_INTEGER){
         AST_Node *node = Make_AST_Node(AST_INTEGER);
+        node->expr_type = TYPE_INT;
         node->int_value = token->token_data.value;
+        parser->token_index++;
+        return node;
+    }else if(token->token_kind == TOKEN_STRING){
+        AST_Node *node = Make_AST_Node(AST_STRING);
+        node->string_value = token->source;
+        node->expr_type = TYPE_STR;
         parser->token_index++;
         return node;
     }else if(token->token_kind == TOKEN_IDENT){
         if(Parser_Peek(parser, 1)->token_kind == TOKEN_OPEN_PAREN){
-            return parse_Call(parser);
+            return parse_Call(parser, false);
         }
         Symbol_Data *symbol = lookup_symbol(&parser->symbols, token->source);
         if(symbol == NULL){
@@ -351,6 +363,7 @@ AST_Node* parse_Primary(Parser *parser){
         }
 
         AST_Node *node = Make_AST_Node(AST_IDENT);
+        node->expr_type = symbol->type;
         node->ident.name = token->source;
         node->ident.loc = token->loc;
         node->ident.var_slot = symbol->variable_slot;
@@ -363,7 +376,7 @@ AST_Node* parse_Primary(Parser *parser){
         Parser_Expect_Token(parser, TOKEN_CLOSE_PAREN);
         return node;
     }else{
-        parser_Error(parser, token, "Expected a number, identifier, or '('\n");
+        parser_Error(parser, token, "Expected a number, string, identifier, or '('\n");
         return Make_AST_Node(AST_NONE);
     }
 }
@@ -397,6 +410,10 @@ AST_Node *parse_Let(Parser *parser){
     if(Parser_Peek(parser, 0)->token_kind == TOKEN_ASSIGN){
         parser->token_index++;
         result->let.initializer = parse_Expr(parser, 0);
+        if(!parser->error_flag 
+            && (result->let.type == TYPE_STR) != (result->let.initializer->expr_type == TYPE_STR)){
+            parser_Error(parser, name, "Does not match variable type.\n");
+        }
     }
 
     if(parser->error_flag) return result;
@@ -450,6 +467,10 @@ AST_Node *parse_Set(Parser *parser){
 
     AST_Node *value = parse_Expr(parser, 0);
     result->set.value = value;
+    if(!parser->error_flag 
+        && (symbol->type == TYPE_STR) != (value->expr_type == TYPE_STR)){
+        parser_Error(parser, name, "Does not match variable type.\n");
+    }
 
     return result;
 
@@ -472,8 +493,14 @@ AST_Node* parse_Expr(Parser *parser, int min_prec){
             Free_AST(rhs);
             return lhs;
         }
+        if(lhs->expr_type == TYPE_STR || rhs->expr_type == TYPE_STR){
+            parser_Error(parser, operator, "Unsupported operator for strings.\n");
+            Free_AST(rhs);
+            return lhs;
+        }
         // Save the Binop Node
         AST_Node *node = Make_AST_Node(AST_BINOP);
+        node->expr_type = precedence <= 3 ? TYPE_BOOL : TYPE_INT;
         node->binop.lhs = lhs;
         node->binop.rhs = rhs;
         node->binop.operator = operator->token_kind;
@@ -493,6 +520,10 @@ AST_Node* parse_Return(Parser *parser){
     AST_Node *node = Make_AST_Node(AST_RETURN);
     AST_Node *return_expr = parse_Expr(parser,0);
     node->return_expr = return_expr;
+    if(!parser->error_flag 
+        && (parser->current_fn->fn.return_type == TYPE_STR) != (return_expr->expr_type == TYPE_STR)){
+        parser_Error(parser, Parser_Peek(parser, -1), "String return type mismatch.\n");
+    }
     return node;
 }
 
@@ -566,7 +597,7 @@ AST_Node* parse_Statement(Parser *parser){
             return Make_AST_Node(AST_NONE);
         }
         AST_Node *node = Make_AST_Node(AST_CALL_STMT);
-        node->call_expr = parse_Call(parser);
+        node->call_expr = parse_Call(parser, true);
         return node;
     }else if(token->token_data.keyword == KEYWORD_IF){
         return parse_If(parser);
@@ -606,6 +637,21 @@ AST_Node *finish_parse_Fn(Parser *parser, AST_Node *node){
     return node;
 }
 
+typedef struct Builtin {
+    const char *name;
+    Type argument;
+} Builtin;
+
+const Builtin *lookup_builtin(String name){
+    static const Builtin builtins[] = {
+        {"print", TYPE_STR}, {"print_int", TYPE_INT}, {"print_nl", TYPE_NONE}
+    };
+    for(size_t i = 0; i < sizeof(builtins) / sizeof(builtins[0]); i++){
+        if(String_Equals_ConstChar(name, builtins[i].name)) return &builtins[i];
+    }
+    return NULL;
+}
+
 AST_Node* parse_Fn(Parser *parser){
     AST_Node *node = Make_AST_Node(AST_FN);
     Parser_Expect_Keyword(parser, KEYWORD_FN);
@@ -614,6 +660,10 @@ AST_Node* parse_Fn(Parser *parser){
     Token *token_name = Parser_Expect_Token(parser, TOKEN_IDENT);
     if(parser->error_flag) return node;
     node->fn.name = token_name->source;
+    if(lookup_builtin(node->fn.name)){
+        parser_Error(parser, token_name, "This name belongs to a built-in function.\n");
+        return node;
+    }
 
     Parser_Expect_Token(parser, TOKEN_OPEN_PAREN);
     if(parser->error_flag) return node;
@@ -672,19 +722,32 @@ AST_Node* parse_Fn(Parser *parser){
     return finish_parse_Fn(parser, node);
 }
 
-AST_Node* parse_Call(Parser *parser){
+AST_Node* parse_Call(Parser *parser, bool as_statement){
     AST_Node *node = Make_AST_Node(AST_CALL);
     // Expect the function name
     Token *fn_name = Parser_Expect_Token(parser, TOKEN_IDENT);
     if(parser->error_flag) return node;
     AST_Node *fn = lookup_function(parser, fn_name->source);
-    if(fn == NULL){
+    const Builtin *builtin = lookup_builtin(fn_name->source);
+    if(builtin && !as_statement){
+        parser_Error(parser, fn_name, "Print functions must be called with the call keyword.\n");
+        return node;
+    }
+    
+    if(fn == NULL && builtin == NULL){
         parser_Error(parser, fn_name, "Function has not been declared.\n");
         return node;
     }
     node->call.name = fn_name->source;
     node->call.loc = fn_name->loc;
-    node->call.return_type = fn->fn.return_type;
+
+    if(builtin == NULL){
+        node->call.return_type = fn->fn.return_type;
+    }else{
+        node->call.return_type = TYPE_NONE;
+    }
+
+    node->expr_type = node->call.return_type;
 
     Parser_Expect_Token(parser, TOKEN_OPEN_PAREN);
     if(parser->error_flag) return node;
@@ -703,8 +766,29 @@ AST_Node* parse_Call(Parser *parser){
     Parser_Expect_Token(parser, TOKEN_CLOSE_PAREN);
     if(parser->error_flag) return node;
 
-    if(node->call.args.count != fn->fn.param.count){
+
+    long expected = 0;
+    if(builtin == NULL){
+        expected = fn->fn.param.count;
+    }else if(builtin->argument != TYPE_NONE){
+        expected = 1;
+    }
+    if(node->call.args.count != expected){
         parser_Error(parser, fn_name, "Incorrect number of arguments.\n");
+    }
+    if(parser->error_flag) return node;
+
+    AST_Node *param = NULL;
+    if(builtin == NULL){
+        param = fn->fn.param.head;
+    }
+    for(AST_Node *arg = node->call.args.head; arg != NULL; arg = arg->next){
+        Type type = builtin ? builtin->argument : param->param.type;
+        if((type == TYPE_STR) != (arg->expr_type == TYPE_STR)){
+            parser_Error(parser, fn_name, "Argument does not match the expected type.\n");
+            return node;
+        }
+        if(param) param = param->next;
     }
     return node;
 }
@@ -780,6 +864,9 @@ void print_ast_with_indent(AST_Node *node, int depth){
             if (node->return_expr != NULL){
                 print_ast_with_indent(node->return_expr, depth + 1);
             }
+            break;
+        case AST_STRING:
+            printf("%*sstring \"%.*s\"\n", 2 * depth, "", Print_String(node->string_value));
             break;
         case AST_INTEGER:
             printf("%*sinteger %ld\n", 2 * depth, "", node->int_value);

@@ -3,6 +3,7 @@ typedef enum SM_Kind{
     SM_END_FN,
     SM_RETURN,
     SM_PUSH,
+    SM_PUSH_STRING,
     SM_LOAD_LOCAL,  // Push the value stored in a local slot.
     SM_STORE_LOCAL, // Pop a value into a local slot.
     SM_ADD,
@@ -32,6 +33,7 @@ typedef struct SM_Instr{
     union{
     String fn_name;
     long int_value;
+    String string_value;
     int var_slot;
     long arg_count;
     long label_id;
@@ -81,6 +83,9 @@ void Print_SM_Instr(SM_Instr sm_instr){
             break;
         case SM_RETURN:
             printf("RET\n");
+            break;
+        case SM_PUSH_STRING:
+            printf("PUSH_STRING \"%.*s\"\n", Print_String(sm_instr.string_value));
             break;
         case SM_PUSH:
             printf("PUSH %ld\n", sm_instr.int_value);
@@ -291,6 +296,11 @@ void Generate_SM_Expr(SM_Instr_List *list, AST_Node *expr){
     // For an integer node, append the value in the instruction
     if(expr->kind == AST_INTEGER){
         SM_Instr_Append(list, Make_SM_Push(expr->int_value));
+        return;
+    }
+
+    if(expr->kind == AST_STRING){
+        SM_Instr_Append(list, (SM_Instr){.kind = SM_PUSH_STRING, .string_value = expr->string_value});
         return;
     }
 

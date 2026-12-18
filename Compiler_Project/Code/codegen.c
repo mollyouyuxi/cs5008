@@ -52,6 +52,7 @@ bool generate_asm_for_fn(AST_Node *fn_node, FILE *out_file)
 
 typedef struct ASM_State {
     // Save the stack depth expected at each label
+    long string_index;
     long *label_depths;
     long stack_depth;
     long call_cleanup_bytes;
@@ -95,6 +96,10 @@ bool generate_asm_for_sm_instr(SM_Instr instr, FILE *out_file, ASM_State *state)
             state->stack_depth--;
             fprintf(out_file, "    pop rax\n    mov [rbp - %ld], rax\n",
                     8L * (instr.var_slot + 1));
+            break;
+        case SM_PUSH_STRING:
+            fprintf(out_file, "    lea rax, [rel data.str%ld]\n    push rax\n", state->string_index++);
+            state->stack_depth++;
             break;
         case SM_PUSH:
             state->stack_depth++;
@@ -229,6 +234,90 @@ bool generate_asm_for_sm_instr(SM_Instr instr, FILE *out_file, ASM_State *state)
     return ferror(out_file) == 0;
 }
 
+// Each string starts with its length followed by the actual bytes.
+void generate_string_data(SM_Instr_List program, FILE *out_file){
+    long index = 0;
+    fprintf(out_file, "section .data\ndata.newline: db 10\n");
+    for(long i = 0; i < program.count; i++){
+        if(program.items[i].kind != SM_PUSH_STRING) continue;
+        String str = program.items[i].string_value;
+        fprintf(out_file, "\ndata.str%ld:\n    dq %ld\n", index++, str.length);
+        // Group printable characters together. Keep other bytes as numbers.
+        bool quoted = false;
+        for(long j = 0; j < str.length; j++){
+            unsigned char ch = str.data[j];
+            if(ch >= 32 && ch <= 126 && ch != '"'){
+                if(!quoted) fprintf(out_file, "    db \"");
+                quoted = true;
+                fputc(ch, out_file);
+            }else{
+                if(quoted) fprintf(out_file, "\"\n");
+                quoted = false;
+                fprintf(out_file, "    db %u\n", (unsigned int)ch);
+            }
+        }
+        if(quoted) fprintf(out_file, "\"\n");
+    }
+}
+
+void generate_print_functions(FILE *out_file){
+    fprintf(out_file,
+        "print:\n"
+        "    mov rdx, [rdi]\n"
+        "    lea rsi, [rdi + 8]\n"
+        "    jmp runtime.write_stdout\n\n"
+        "print_nl:\n"
+        "    lea rsi, [rel data.newline]\n"
+        "    mov edx, 1\n"
+        "    jmp runtime.write_stdout\n\n");
+
+    // Save the digits backwards, starting with the ones place.
+    fprintf(out_file,
+        "print_int:\n"
+        "    sub rsp, 40\n"
+        "    lea rsi, [rsp + 32]\n"
+        "    mov rax, rdi\n"
+        "    mov ecx, 10\n"
+        "    test rax, rax\n"
+        "    jns .digits\n"
+        "    neg rax\n"
+        ".digits:\n"
+        "    xor edx, edx\n"
+        "    div rcx\n"
+        "    add dl, 48\n"
+        "    dec rsi\n"
+        "    mov [rsi], dl\n"
+        "    test rax, rax\n"
+        "    jnz .digits\n"
+        "    test rdi, rdi\n"
+        "    jns .ready\n"
+        "    dec rsi\n"
+        "    mov byte [rsi], 45\n"
+        ".ready:\n"
+        "    lea rdx, [rsp + 32]\n"
+        "    sub rdx, rsi\n"
+        "    call runtime.write_stdout\n"
+        "    add rsp, 40\n"
+        "    ret\n\n");
+
+    // Linux write uses rsi for the buffer and rdx for its size.
+    fprintf(out_file,
+        "runtime.write_stdout:\n"
+        "    mov edi, 1\n"
+        ".more:\n"
+        "    mov eax, 1\n"
+        "    syscall\n"
+        "    cmp rax, -4\n"
+        "    je .more\n"
+        "    test rax, rax\n"
+        "    jle .done\n"
+        "    add rsi, rax\n"
+        "    sub rdx, rax\n"
+        "    jnz .more\n"
+        ".done:\n"
+        "    ret\n\n");
+}
+
 bool generate_asm(SM_Instr_List sm_program, FILE *out_file)
 {
     if(out_file == NULL || sm_program.items == NULL || sm_program.count <= 0){
@@ -236,7 +325,10 @@ bool generate_asm(SM_Instr_List sm_program, FILE *out_file)
         return false;
     }
 
+    generate_string_data(sm_program, out_file);
+    fprintf(out_file, "\nsection .text\n");
     generate_preamble(out_file);
+    generate_print_functions(out_file);
     ASM_State state = {0};
     if(sm_program.next_label_id > 0){
         state.label_depths = malloc(sm_program.next_label_id * sizeof(long));
